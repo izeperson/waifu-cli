@@ -2,6 +2,8 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Write};
+use std::fs::OpenOptions;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -35,23 +37,63 @@ struct DownloadFilters {
 
 fn get_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 { return None; }
-    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
         let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
         return Some((w, h));
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        let w = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as u32;
+        let h = u16::from_le_bytes(bytes[8..10].try_into().ok()?) as u32;
+        return Some((w, h));
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|kind| kind == b"WEBP") {
+        match bytes.get(12..16)? {
+            b"VP8X" if bytes.len() >= 30 => {
+                let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+                let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+                return Some((w, h));
+            }
+            b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9d, 0x01, 0x2a] => {
+                let w = u16::from_le_bytes(bytes[26..28].try_into().ok()?) & 0x3fff;
+                let h = u16::from_le_bytes(bytes[28..30].try_into().ok()?) & 0x3fff;
+                return Some((w as u32, h as u32));
+            }
+            b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2f => {
+                let w = 1 + (((bytes[22] as u32 & 0x3f) << 8) | bytes[21] as u32);
+                let h = 1 + (((bytes[24] as u32 & 0x0f) << 10)
+                    | ((bytes[23] as u32) << 2)
+                    | ((bytes[22] as u32 & 0xc0) >> 6));
+                return Some((w, h));
+            }
+            _ => return None,
+        }
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         let mut i = 2;
         while i + 9 < bytes.len() {
             if bytes[i] != 0xFF { i += 1; continue; }
-            if bytes[i+1] == 0xC0 || bytes[i+1] == 0xC2 {
+            let marker = bytes[i + 1];
+            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
                 let h = u16::from_be_bytes(bytes[i+5..i+7].try_into().ok()?) as u32;
                 let w = u16::from_be_bytes(bytes[i+7..i+9].try_into().ok()?) as u32;
                 return Some((w, h));
             }
+            if matches!(marker, 0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7) {
+                i += 2;
+                continue;
+            }
+            if i + 4 > bytes.len() { return None; }
             i += 2 + u16::from_be_bytes(bytes[i+2..i+4].try_into().ok()?) as usize;
         }
     }
     None
+}
+
+fn looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xff, 0xd8, 0xff])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|kind| kind == b"WEBP"))
+        || bytes.starts_with(b"BM")
 }
 
 fn show_stats(client: &Client, categories: &[String]) {
@@ -74,7 +116,8 @@ fn show_stats(client: &Client, categories: &[String]) {
     let category = &categories[0];
 
     let batch: ManyResp = match client.get(&format!("{}/{}", API, category))
-        .send() 
+        .send()
+        .and_then(|r| r.error_for_status())
         .and_then(|r| r.json()) {
         Ok(i) => i,
         Err(_e) => {
@@ -83,11 +126,15 @@ fn show_stats(client: &Client, categories: &[String]) {
             return;
         }
     };
-    let img = &batch.results[0];
+    let Some(img) = batch.results.first() else {
+        println!("{RED}Program Test: Failed{RESET}");
+        println!("The API returned no images for '{}'.", category);
+        return;
+    };
     println!("Single Image Fetch: {}Passed{}", GREEN, RESET);
     println!("Image URL: {}", img.url);
 
-    let bytes = match client.get(&img.url).send().and_then(|r| r.bytes()) {
+    let bytes = match client.get(&img.url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
         Ok(b) => b,
         Err(_e) => {
             println!("{RED}Program Test: Failed{RESET}");
@@ -99,7 +146,8 @@ fn show_stats(client: &Client, categories: &[String]) {
     println!("Size: {:.2} KB", bytes.len() as f64 / 1024.0);
 
     let batch_resp: ManyResp = match client.get(&format!("{}/{}?amount=5", API, category))
-        .send() 
+        .send()
+        .and_then(|r| r.error_for_status())
         .and_then(|r| r.json()) {
         Ok(b) => b,
         Err(_e) => {
@@ -185,6 +233,22 @@ fn check_all_endpoints(client: &Client, categories: &[String]) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args: Vec<String> = std::env::args().collect();
+    let mut upscale = true;
+    if let Some(pos) = args.iter().position(|x| x == "--no-upscale") {
+        upscale = false;
+        args.remove(pos);
+    }
+
+    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
+        print_help();
+        return Ok(());
+    }
+    if matches!(args.get(1).map(String::as_str), Some("-v" | "--version")) {
+        println!("waifu-cli version {}", VERSION);
+        return Ok(());
+    }
+
     let client = build_client().unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1); });
 
     let ep = fetch_endpoints(&client).map_err(|e| {
@@ -194,15 +258,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut categories = ep.sfw;
     categories.sort();
 
-    let mut upscale = true;
-    let mut args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|x| x == "--no-upscale") {
-        upscale = false;
-        args.remove(pos);
-    }
-
     if args.len() < 2 {
-        let category = &categories[rand::random::<usize>() % categories.len()];
+        let category = random_category(&categories)?;
         fetch_and_display_image(&client, category, upscale)?;
         return Ok(());
     }
@@ -214,11 +271,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("waifu-cli version {}", VERSION);
         }
         "-r" | "--random" => {
-            let category = &categories[rand::random::<usize>() % categories.len()];
+            let category = random_category(&categories)?;
             fetch_and_display_image(&client, category, upscale)?;
         }
         "-o" | "--open" => {
-            let category = &categories[rand::random::<usize>() % categories.len()];
+            let category = random_category(&categories)?;
             if let Ok(img) = fetch_image(&client, category) {
                 println!("Opening random image: {}", img.url);
                 let _ = if cfg!(target_os = "windows") {
@@ -322,6 +379,53 @@ fn print_help() {
     println!("  -h, --help              Show this help message");
 }
 
+fn random_category(categories: &[String]) -> Result<&str, io::Error> {
+    if categories.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "The API returned no available categories.",
+        ));
+    }
+    let index = rand::random::<usize>() % categories.len();
+    Ok(&categories[index])
+}
+
+fn save_bytes_unique(url: &str, bytes: &[u8]) -> io::Result<String> {
+    let path_part = url.split(['?', '#']).next().unwrap_or_default();
+    let basename = path_part.rsplit('/').next().unwrap_or_default();
+    let basename = if basename.is_empty() || basename == "." || basename == ".." {
+        "waifu.png"
+    } else {
+        basename
+    };
+    let path = Path::new(basename);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("waifu");
+    let extension = path.extension().and_then(|s| s.to_str());
+
+    for suffix in 0u64.. {
+        let filename = if suffix == 0 {
+            basename.to_owned()
+        } else if let Some(extension) = extension {
+            format!("{}-{}.{}", stem, suffix, extension)
+        } else {
+            format!("{}-{}", stem, suffix)
+        };
+        match OpenOptions::new().write(true).create_new(true).open(&filename) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&filename);
+                    return Err(error);
+                }
+                return Ok(filename);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("infinite filename suffix range")
+}
+
 fn render_image(bytes: &[u8], cols: u16, rows: u16, is_interactive: bool, upscale: bool) -> bool {
     let title = "--waifu-cli--";
     let title_padding = cols.saturating_sub(title.len() as u16) / 2;
@@ -407,7 +511,7 @@ fn fetch_and_display_image(client: &Client, category: &str, upscale: bool) -> Re
             }
         };
 
-        let response = client.get(&img.url).send();
+        let response = client.get(&img.url).send().and_then(|r| r.error_for_status());
         let mut bytes = match response {
             Ok(resp) => {
                 let content_type = resp.headers()
@@ -419,7 +523,13 @@ fn fetch_and_display_image(client: &Client, category: &str, upscale: bool) -> Re
                     eprintln!("Warning: URL may not be an image (Content-Type: {})", content_type);
                 }
 
-                resp.bytes().map(|b| b.to_vec()).unwrap_or_default()
+                let bytes = resp.bytes().map(|b| b.to_vec()).unwrap_or_default();
+                if !bytes.is_empty() && !looks_like_image(&bytes) {
+                    eprintln!("Error: The URL did not return a supported image file.");
+                    Vec::new()
+                } else {
+                    bytes
+                }
             }
             Err(_) => Vec::new(),
         };
@@ -461,8 +571,7 @@ fn fetch_and_display_image(client: &Client, category: &str, upscale: bool) -> Re
                     KeyCode::Char('s') => {
                         let _ = terminal::disable_raw_mode();
                         let _ = execute!(io::stdout(), MoveToColumn(0), terminal::Clear(terminal::ClearType::CurrentLine));
-                        let filename = img.url.split('/').last().unwrap_or("waifu.png");
-                        if std::fs::write(filename, &bytes).is_ok() {
+                        if let Ok(filename) = save_bytes_unique(&img.url, &bytes) {
                             println!("Image saved as {}", filename);
                             println!();
                         } else {
@@ -543,150 +652,134 @@ fn fetch_and_display_image(client: &Client, category: &str, upscale: bool) -> Re
     Ok(())
 }
 
-fn batch_download(client: &Client, category: &str, count: usize, filters: DownloadFilters) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "Starting batch download of {} images from category '{}'...",
-        count, category
-    );
-    let start_time = Instant::now();
+enum DownloadOutcome {
+    Saved,
+    RejectedByFilter,
+    Failed(String),
+}
 
-    let mut seen_urls: HashSet<String> = HashSet::new();
-    let mut urls: Vec<String> = Vec::new();
-    let mut stalled_batches = 0;
+fn batch_download(client: &Client, category: &str, count: usize, filters: DownloadFilters) -> Result<(), Box<dyn std::error::Error>> {
+    if count == 0 {
+        return Err("Batch amount must be greater than zero.".into());
+    }
+    println!("Starting batch download of {} images from category '{}'...", count, category);
+    let start_time = Instant::now();
+    let mut seen_urls = HashSet::new();
+    let mut saved = 0usize;
+    let mut attempted = 0usize;
+    let mut rejected = 0usize;
+    let mut failed = 0usize;
+    let mut stalled_batches = 0usize;
     const MAX_STALLED_BATCHES: usize = 3;
 
-    while urls.len() < count {
-        let request_amount = std::cmp::min(count - urls.len(), 20);
+    while saved < count {
+        let request_amount = (count - saved).min(20);
         let mut data: ManyResp = client
             .get(format!("{}/{}?amount={}", API, category, request_amount))
             .send()?
+            .error_for_status()?
             .json()?;
-
         if data.results.is_empty() {
             break;
         }
 
-        let urls_before_batch = urls.len();
-        data.results
-            .retain(|img| seen_urls.insert(img.url.clone()));
-
-        urls.extend(data.results.into_iter().map(|img| img.url));
-
-        if urls.len() == urls_before_batch {
+        data.results.retain(|img| seen_urls.insert(img.url.clone()));
+        let mut urls: Vec<String> = data.results.into_iter().map(|img| img.url).collect();
+        if urls.is_empty() {
             stalled_batches += 1;
             if stalled_batches >= MAX_STALLED_BATCHES {
-                eprintln!(
-                    "API returned no new image URLs in {} consecutive batches; stopping at {} unique images.",
-                    stalled_batches,
-                    urls.len()
-                );
+                eprintln!("API returned no new image URLs in {} consecutive batches.", stalled_batches);
                 break;
             }
-        } else {
-            stalled_batches = 0;
+            continue;
         }
+        stalled_batches = 0;
+        urls.truncate(count - saved);
+        let queued = urls.len();
 
-        if urls.len() >= count {
-            break;
+        let workers = urls.len().min(32);
+        let (job_tx, job_rx) = mpsc::channel::<String>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (res_tx, res_rx) = mpsc::channel::<DownloadOutcome>();
+        for url in urls {
+            let _ = job_tx.send(url);
         }
-    }
+        drop(job_tx);
 
-    urls.truncate(count);
-    let count = urls.len();
-
-    if count == 0 {
-        return Err("Failed to fetch image URLs from the API.".into());
-    }
-
-    let workers = std::cmp::min(count, 32);
-    let (job_tx, job_rx) = mpsc::channel::<String>();
-    let job_rx = Arc::new(Mutex::new(job_rx));
-    let (res_tx, res_rx) = mpsc::channel();
-
-    for url in urls {
-        let _ = job_tx.send(url);
-    }
-    drop(job_tx);
-
-    let mut handles = Vec::new();
-
-    for _ in 0..workers {
-        let job_rx = Arc::clone(&job_rx);
-        let res_tx = res_tx.clone();
-        let thread_client = client.clone();
-
-        handles.push(thread::spawn(move || {
-            let client = thread_client;
-            loop {
-                let url = {
-                    if let Ok(lock) = job_rx.lock() {
-                        match lock.recv() {
-                            Ok(u) => u,
-                            Err(_) => break,
-                        }
-                    } else { break; }
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let job_rx = Arc::clone(&job_rx);
+            let res_tx = res_tx.clone();
+            let thread_client = client.clone();
+            handles.push(thread::spawn(move || loop {
+                let url = match job_rx.lock() {
+                    Ok(receiver) => match receiver.recv() {
+                        Ok(url) => url,
+                        Err(_) => break,
+                    },
+                    Err(_) => break,
                 };
 
-                let start = Instant::now();
-                let mut success = false;
-                for _ in 0..3 {
-                    if let Ok(bytes) = client.get(&url).send().and_then(|r| r.bytes()) {
-                        let size_kb = bytes.len() as f64 / 1024.0;
-                        let dims = get_image_dimensions(&bytes);
-                        
-                        let size_ok = filters.min_size_kb.map_or(true, |s| size_kb >= s);
-                        let width_ok = filters.min_width.map_or(true, |w| dims.map_or(false, |(dw, _)| dw >= w));
-                        let height_ok = filters.min_height.map_or(true, |h| dims.map_or(false, |(_, dh)| dh >= h));
-
-                        if size_ok && width_ok && height_ok {
-                            let filename = url.split('/').last().unwrap_or("waifu.png");
-                            match std::fs::write(filename, &bytes) {
-                                Ok(_) => {
-                                    let elapsed = start.elapsed().as_secs_f64();
-                                    let speed = bytes.len() as f64 / 1024.0 / elapsed;
-                                    let _ = res_tx.send(speed);
-                                    success = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    eprintln!("\nError saving '{}': {}", filename, e);
-                                    break;
-                                }
+                let mut outcome = DownloadOutcome::Failed("download failed".to_owned());
+                for attempt in 0..3 {
+                    match thread_client.get(&url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
+                        Ok(bytes) => {
+                            if !looks_like_image(&bytes) {
+                                outcome = DownloadOutcome::Failed("response was not a supported image file".to_owned());
+                                break;
                             }
-                        } else {
+                            let size_kb = bytes.len() as f64 / 1024.0;
+                            let dims = get_image_dimensions(&bytes);
+                            let size_ok = filters.min_size_kb.map_or(true, |minimum| size_kb >= minimum);
+                            let width_ok = filters.min_width.map_or(true, |minimum| dims.is_some_and(|(width, _)| width >= minimum));
+                            let height_ok = filters.min_height.map_or(true, |minimum| dims.is_some_and(|(_, height)| height >= minimum));
+                            if !size_ok || !width_ok || !height_ok {
+                                outcome = DownloadOutcome::RejectedByFilter;
+                            } else {
+                                outcome = match save_bytes_unique(&url, &bytes) {
+                                    Ok(_) => DownloadOutcome::Saved,
+                                    Err(error) => DownloadOutcome::Failed(format!("save failed: {}", error)),
+                                };
+                            }
                             break;
                         }
+                        Err(error) => {
+                            outcome = DownloadOutcome::Failed(error.to_string());
+                            if attempt < 2 {
+                                thread::sleep(std::time::Duration::from_millis(500));
+                            }
+                        }
                     }
-                    thread::sleep(std::time::Duration::from_millis(500));
                 }
-                
-                if !success {
-                    let _ = res_tx.send(0.0);
+                let _ = res_tx.send(outcome);
+            }));
+        }
+        drop(res_tx);
+
+        let mut received = 0usize;
+        while received < queued {
+            match res_rx.recv() {
+                Ok(DownloadOutcome::Saved) => saved += 1,
+                Ok(DownloadOutcome::RejectedByFilter) => rejected += 1,
+                Ok(DownloadOutcome::Failed(error)) => {
+                    failed += 1;
+                    eprintln!("\nBatch item failed: {}", error);
                 }
+                Err(_) => break,
             }
-        }));
+            received += 1;
+            attempted += 1;
+            print!("\rProcessed {} candidates; saved {}/{}", attempted, saved, count);
+            let _ = io::stdout().flush();
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
 
-    for i in 0..count {
-        let speed = res_rx.recv().unwrap_or(0.0) / 1024.0;
-        let percentage = ((i + 1) * 100) / count;
-        let bar_len = 30;
-        let filled = bar_len * (i + 1) / count;
-        let bar: String = "=".repeat(filled) + &" ".repeat(bar_len - filled);
-
-        print!("\r[{}] {}% | Downloaded {}/{} | Speed: {:.2} MB/s",
-            bar, percentage, i + 1, count, speed);
-        let _ = io::stdout().flush();
+    println!("\nSaved {}/{} requested images in {:.2?} ({} candidates, {} filtered, {} failed).", saved, count, start_time.elapsed(), attempted, rejected, failed);
+    if saved < count {
+        eprintln!("The API didn't provide enough unique usable images to meet the requested amount.");
     }
-
-    for h in handles {
-        let _ = h.join();
-    }
-
-    println!(
-        "\nCompleted {} images in {:.2?}",
-        count,
-        start_time.elapsed()
-    );
     Ok(())
 }
