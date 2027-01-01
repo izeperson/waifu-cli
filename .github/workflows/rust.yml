@@ -2,9 +2,9 @@ name: Rust CI
 
 on:
   push:
-    branches: [ "main" ] # main branch
+    branches: [ "main", "development" ] # build on any branch (this is SO much better than the previous action lol)
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "development" ]
 
 env:
   CARGO_TERM_COLOR: always

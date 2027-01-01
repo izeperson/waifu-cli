@@ -1,5 +1,6 @@
 use reqwest::blocking::Client;
 use serde::Deserialize;
+use std::time::Duration;
 
 pub const API: &str = "https://nekos.best/api/v2";
 
@@ -31,7 +32,8 @@ pub struct ImageResp {
 
 pub fn build_client() -> Result<Client, String> {
     Client::builder()
-        .user_agent("waifu-cli/0.1.6")
+        .user_agent("waifu-cli/0.1.7")
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("Failed to build client: {}", e))
 }
@@ -61,8 +63,6 @@ pub fn fetch_image(client: &Client, category: &str) -> Result<ImageResp, String>
     }
 
     let resp: NekosResp = response
-        .error_for_status()
-        .map_err(|e| format!("API returned an error: {}", e))?
         .json()
         .map_err(|e| format!("Failed to decode image response: {}", e))?;
 
