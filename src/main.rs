@@ -127,22 +127,39 @@ fn check_all_endpoints(client: &Client, categories: &[String]) {
 
     println!("Thorough Connectivity Check ({} categories):", categories.len());
     let start_time = Instant::now();
+    const MAX_WORKERS: usize = 8;
+
+    let (job_tx, job_rx) = mpsc::channel();
+    for category in categories {
+        let _ = job_tx.send(category.clone());
+    }
+    drop(job_tx);
+
+    let job_rx = Arc::new(Mutex::new(job_rx));
     let (tx, rx) = mpsc::channel();
     let mut handles = Vec::new();
 
-    for category in categories {
-        let category_clone = category.clone();
+    for _ in 0..categories.len().min(MAX_WORKERS) {
+        let job_rx = Arc::clone(&job_rx);
         let tx_clone = tx.clone();
         let thread_client = client.clone();
 
         handles.push(thread::spawn(move || {
-            let url = format!("{}/{}", API, category_clone);
-            let is_success = if let Ok(resp) = thread_client.get(&url).send() {
-                resp.status().is_success()
-            } else {
-                false
-            };
-            let _ = tx_clone.send((category_clone, is_success));
+            loop {
+                let category = match job_rx.lock() {
+                    Ok(receiver) => receiver.try_recv(),
+                    Err(_) => break,
+                };
+                let Ok(category) = category else { break };
+
+                let url = format!("{}/{}", API, category);
+                let is_success = if let Ok(resp) = thread_client.get(&url).send() {
+                    resp.status().is_success()
+                } else {
+                    false
+                };
+                let _ = tx_clone.send((category, is_success));
+            }
         }));
     }
     drop(tx);
@@ -535,6 +552,8 @@ fn batch_download(client: &Client, category: &str, count: usize, filters: Downlo
 
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut urls: Vec<String> = Vec::new();
+    let mut stalled_batches = 0;
+    const MAX_STALLED_BATCHES: usize = 3;
 
     while urls.len() < count {
         let request_amount = std::cmp::min(count - urls.len(), 20);
@@ -547,10 +566,25 @@ fn batch_download(client: &Client, category: &str, count: usize, filters: Downlo
             break;
         }
 
+        let urls_before_batch = urls.len();
         data.results
             .retain(|img| seen_urls.insert(img.url.clone()));
 
         urls.extend(data.results.into_iter().map(|img| img.url));
+
+        if urls.len() == urls_before_batch {
+            stalled_batches += 1;
+            if stalled_batches >= MAX_STALLED_BATCHES {
+                eprintln!(
+                    "API returned no new image URLs in {} consecutive batches; stopping at {} unique images.",
+                    stalled_batches,
+                    urls.len()
+                );
+                break;
+            }
+        } else {
+            stalled_batches = 0;
+        }
 
         if urls.len() >= count {
             break;
