@@ -57,7 +57,7 @@ fn show_stats(client: &Client, categories: &[String]) {
 
     let category = &categories[0];
 
-    let batch: ManyResp = match client.get(&format!("{}/{}", API, category))
+    let batch: ManyResp = match client.get(format!("{}/{}", API, category))
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json()) {
@@ -87,7 +87,7 @@ fn show_stats(client: &Client, categories: &[String]) {
     println!("Image Bytes: {}OK{}", GREEN, RESET);
     println!("Size: {:.2} KB", bytes.len() as f64 / 1024.0);
 
-    let batch_resp: ManyResp = match client.get(&format!("{}/{}?amount=5", API, category))
+    let batch_resp: ManyResp = match client.get(format!("{}/{}?amount=5", API, category))
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json()) {
@@ -461,15 +461,11 @@ impl TerminalGuard {
     }
 
     fn restore(&mut self) {
-        if self.raw_mode {
-            if terminal::disable_raw_mode().is_ok() {
-                self.raw_mode = false;
-            }
+        if self.raw_mode && terminal::disable_raw_mode().is_ok() {
+            self.raw_mode = false;
         }
-        if self.alternate_screen {
-            if execute!(io::stdout(), LeaveAlternateScreen, Show).is_ok() {
-                self.alternate_screen = false;
-            }
+        if self.alternate_screen && execute!(io::stdout(), LeaveAlternateScreen, Show).is_ok() {
+            self.alternate_screen = false;
         }
     }
 }
@@ -587,15 +583,15 @@ fn load_image_with_progress(
             return Err("Termination requested.".to_owned());
         }
         render_loading_screen(&message, frame, &mut previous_size);
-        if event::poll(Duration::from_millis(100)).map_err(|error| error.to_string())? {
-            if let Event::Key(key) = event::read().map_err(|error| error.to_string())? {
-                if is_ctrl_c(key.code, key.modifiers) {
-                    termination_requested.store(true, Ordering::Relaxed);
-                    return Err("Termination requested.".to_owned());
-                }
-                if is_loading_cancel_key(key.code, key.modifiers) {
-                    return Err("Loading cancelled by user.".to_owned());
-                }
+        if event::poll(Duration::from_millis(100)).map_err(|error| error.to_string())?
+            && let Event::Key(key) = event::read().map_err(|error| error.to_string())?
+        {
+            if is_ctrl_c(key.code, key.modifiers) {
+                termination_requested.store(true, Ordering::Relaxed);
+                return Err("Termination requested.".to_owned());
+            }
+            if is_loading_cancel_key(key.code, key.modifiers) {
+                return Err("Loading cancelled by user.".to_owned());
             }
         }
         match rx.try_recv() {
@@ -847,9 +843,9 @@ fn batch_download(client: &Client, category: &str, count: usize, filters: Downlo
                             }
                             let size_kb = bytes.len() as f64 / 1024.0;
                             let dims = get_image_dimensions(&bytes);
-                            let size_ok = filters.min_size_kb.map_or(true, |minimum| size_kb >= minimum);
-                            let width_ok = filters.min_width.map_or(true, |minimum| dims.is_some_and(|(width, _)| width >= minimum));
-                            let height_ok = filters.min_height.map_or(true, |minimum| dims.is_some_and(|(_, height)| height >= minimum));
+                            let size_ok = filters.min_size_kb.is_none_or(|minimum| size_kb >= minimum);
+                            let width_ok = filters.min_width.is_none_or(|minimum| dims.is_some_and(|(width, _)| width >= minimum));
+                            let height_ok = filters.min_height.is_none_or(|minimum| dims.is_some_and(|(_, height)| height >= minimum));
                             if !size_ok || !width_ok || !height_ok {
                                 outcome = DownloadOutcome::RejectedByFilter;
                             } else {
