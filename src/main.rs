@@ -193,11 +193,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = build_client().unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1); });
 
-    let ep = fetch_endpoints(&client).map_err(|e| {
-        format!("API Error: {}", e)
-    })?;
-
-    let mut categories = ep.sfw;
+    let mut categories = if matches!(args.get(1).map(String::as_str), Some("-c" | "--category")) {
+        Vec::new()
+    } else {
+        let ep = fetch_endpoints(&client).map_err(|e| format!("API Error: {}", e))?;
+        ep.sfw
+    };
     categories.sort();
 
     if args.len() < 2 {
@@ -244,44 +245,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
             let category_name = &args[2];
-            if categories.contains(category_name) {
-                if args.len() >= 5 && (args[3] == "-n" || args[3] == "--batch") {
-                    let amount_str = &args[4];
-                    match amount_str.parse::<usize>() {
-                        Ok(amount) => {
-                            let mut filters = DownloadFilters::default();
-                            let mut i = 5;
-                            while i < args.len() {
-                                match args[i].as_str() {
-                                    "--min-size" => {
-                                        if let Some(s) = args.get(i+1).and_then(|v| v.parse().ok()) { filters.min_size_kb = Some(s); }
-                                        i += 2;
-                                    }
-                                    "--min-width" => {
-                                        if let Some(w) = args.get(i+1).and_then(|v| v.parse().ok()) { filters.min_width = Some(w); }
-                                        i += 2;
-                                    }
-                                    "--min-height" => {
-                                        if let Some(h) = args.get(i+1).and_then(|v| v.parse().ok()) { filters.min_height = Some(h); }
-                                        i += 2;
-                                    }
-                                    _ => i += 1,
+            if args.len() >= 5 && (args[3] == "-n" || args[3] == "--batch") {
+                let amount_str = &args[4];
+                match amount_str.parse::<usize>() {
+                    Ok(amount) => {
+                        let mut filters = DownloadFilters::default();
+                        let mut i = 5;
+                        while i < args.len() {
+                            match args[i].as_str() {
+                                "--min-size" => {
+                                    if let Some(s) = args.get(i+1).and_then(|v| v.parse().ok()) { filters.min_size_kb = Some(s); }
+                                    i += 2;
                                 }
+                                "--min-width" => {
+                                    if let Some(w) = args.get(i+1).and_then(|v| v.parse().ok()) { filters.min_width = Some(w); }
+                                    i += 2;
+                                }
+                                "--min-height" => {
+                                    if let Some(h) = args.get(i+1).and_then(|v| v.parse().ok()) { filters.min_height = Some(h); }
+                                    i += 2;
+                                }
+                                _ => i += 1,
                             }
-                            batch_download(&client, category_name, amount, filters)?
-                        },
-                        Err(_e) => {
-                            eprintln!("Error: Invalid amount '{}'.", amount_str);
-                            std::process::exit(1);
                         }
+                        batch_download(&client, category_name, amount, filters)?
                     }
-                } else {
-                    fetch_and_display_image(&client, category_name, upscale)?;
+                    Err(_e) => {
+                        eprintln!("Error: Invalid amount '{}'.", amount_str);
+                        std::process::exit(1);
+                    }
                 }
             } else {
-                eprintln!("Error: Invalid category '{}'.", category_name);
-                eprintln!("Run 'waifu -l' to see available categories.");
-                std::process::exit(1);
+                fetch_and_display_image(&client, category_name, upscale)?;
             }
         }
         "-h" | "--help" => {
