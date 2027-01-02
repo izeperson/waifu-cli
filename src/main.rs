@@ -220,13 +220,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let category = random_category(&categories)?;
             if let Ok(img) = fetch_image(&client, category) {
                 println!("Opening random image: {}", img.url);
-                let _ = if cfg!(target_os = "windows") {
-                    Command::new("cmd").args(["/C", "start", &img.url]).spawn()
-                } else if cfg!(target_os = "macos") {
-                    Command::new("open").arg(&img.url).spawn()
-                } else {
-                    Command::new("xdg-open").arg(&img.url).spawn()
-                };
+                let _ = open_url(&img.url);
             } else {
                 eprintln!("Error: Failed to fetch image for opening.");
             }
@@ -329,6 +323,29 @@ fn random_category(categories: &[String]) -> Result<&str, io::Error> {
     }
     let index = rand::random::<usize>() % categories.len();
     Ok(&categories[index])
+}
+
+fn open_url(url: &str) -> io::Result<()> {
+    let mut command = if cfg!(target_os = "windows") {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", url]);
+        command
+    } else if cfg!(target_os = "macos") {
+        let mut command = Command::new("open");
+        command.arg(url);
+        command
+    } else {
+        let mut command = Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 fn run_viewer(
@@ -712,13 +729,7 @@ fn fetch_and_display_image(client: &Client, category: &str, upscale: bool) -> Re
                         let _ = print_prompt();
                     }
                     KeyCode::Char('o') => {
-                        let _ = if cfg!(target_os = "windows") {
-                            Command::new("cmd").args(["/C", "start", &img.url]).spawn()
-                        } else if cfg!(target_os = "macos") {
-                            Command::new("open").arg(&img.url).spawn()
-                        } else {
-                            Command::new("xdg-open").arg(&img.url).spawn()
-                        };
+                        let _ = open_url(&img.url);
                     }
                     KeyCode::Char('n') => {
                         continue_fetching = true;
