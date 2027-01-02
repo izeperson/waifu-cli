@@ -12,12 +12,40 @@ env:
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v4
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release --verbose
+      - name: Upload built program
+        uses: actions/upload-artifact@v4
+        with:
+          name: waifu-linux-amd64
+          path: target/release/waifu
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Rust tests
+        run: cargo test --verbose
+      - name: Download built program
+        uses: actions/download-artifact@v4
+        with:
+          name: waifu-linux-amd64
+          path: dist
+      - name: Smoke test built program
+        run: |
+          chmod +x dist/waifu
+          package_version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "waifu"))')"
+          test "$(./dist/waifu --version)" = "waifu-cli version $package_version"
+
+  linter:
+    name: Linter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings

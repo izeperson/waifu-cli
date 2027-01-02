@@ -24,7 +24,7 @@ use zeroize::Zeroize;
 mod api;
 use api::{fetch_endpoints, fetch_image, build_client, API};
 
-const VERSION: &str = "0.1.7";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Deserialize)]
 struct ManyResp {
