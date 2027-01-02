@@ -11,5 +11,4 @@ target/
 *.log
 *.tmp
 *.temp
-Cargo.lock
 test_images/
