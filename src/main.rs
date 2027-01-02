@@ -1,17 +1,14 @@
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::io::{self, IsTerminal, Read, Write};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::io::{self, Write};
+use std::fs::OpenOptions;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use crate::api::ImageResp;
-use waifu::{
-    format_download_progress, get_image_dimensions, is_ctrl_c, is_loading_cancel_key,
-    looks_like_image, save_bytes_unique, tui_layout,
-};
 use crossterm::terminal::size;
 use crossterm::{
     cursor::{Hide, MoveTo, MoveToColumn, Show},
@@ -24,7 +21,7 @@ use zeroize::Zeroize;
 mod api;
 use api::{fetch_endpoints, fetch_image, build_client, API};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = "0.1.7";
 
 #[derive(Debug, Deserialize)]
 struct ManyResp {
@@ -36,6 +33,67 @@ struct DownloadFilters {
     min_size_kb: Option<f64>,
     min_width: Option<u32>,
     min_height: Option<u32>,
+}
+
+fn get_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 { return None; }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+        return Some((w, h));
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        let w = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as u32;
+        let h = u16::from_le_bytes(bytes[8..10].try_into().ok()?) as u32;
+        return Some((w, h));
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|kind| kind == b"WEBP") {
+        match bytes.get(12..16)? {
+            b"VP8X" if bytes.len() >= 30 => {
+                let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+                let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+                return Some((w, h));
+            }
+            b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9d, 0x01, 0x2a] => {
+                let w = u16::from_le_bytes(bytes[26..28].try_into().ok()?) & 0x3fff;
+                let h = u16::from_le_bytes(bytes[28..30].try_into().ok()?) & 0x3fff;
+                return Some((w as u32, h as u32));
+            }
+            b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2f => {
+                let w = 1 + (((bytes[22] as u32 & 0x3f) << 8) | bytes[21] as u32);
+                let h = 1 + (((bytes[24] as u32 & 0x0f) << 10)
+                    | ((bytes[23] as u32) << 2)
+                    | ((bytes[22] as u32 & 0xc0) >> 6));
+                return Some((w, h));
+            }
+            _ => return None,
+        }
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        let mut i = 2;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF { i += 1; continue; }
+            let marker = bytes[i + 1];
+            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+                let h = u16::from_be_bytes(bytes[i+5..i+7].try_into().ok()?) as u32;
+                let w = u16::from_be_bytes(bytes[i+7..i+9].try_into().ok()?) as u32;
+                return Some((w, h));
+            }
+            if matches!(marker, 0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7) {
+                i += 2;
+                continue;
+            }
+            if i + 4 > bytes.len() { return None; }
+            i += 2 + u16::from_be_bytes(bytes[i+2..i+4].try_into().ok()?) as usize;
+        }
+    }
+    None
+}
+
+fn looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xff, 0xd8, 0xff])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|kind| kind == b"WEBP"))
+        || bytes.starts_with(b"BM")
 }
 
 fn show_stats(client: &Client, categories: &[String]) {
@@ -57,7 +115,7 @@ fn show_stats(client: &Client, categories: &[String]) {
 
     let category = &categories[0];
 
-    let batch: ManyResp = match client.get(format!("{}/{}", API, category))
+    let batch: ManyResp = match client.get(&format!("{}/{}", API, category))
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json()) {
@@ -87,7 +145,7 @@ fn show_stats(client: &Client, categories: &[String]) {
     println!("Image Bytes: {}OK{}", GREEN, RESET);
     println!("Size: {:.2} KB", bytes.len() as f64 / 1024.0);
 
-    let batch_resp: ManyResp = match client.get(format!("{}/{}?amount=5", API, category))
+    let batch_resp: ManyResp = match client.get(&format!("{}/{}?amount=5", API, category))
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json()) {
@@ -220,7 +278,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let category = random_category(&categories)?;
             if let Ok(img) = fetch_image(&client, category) {
                 println!("Opening random image: {}", img.url);
-                let _ = open_url(&img.url);
+                let _ = if cfg!(target_os = "windows") {
+                    Command::new("cmd").args(["/C", "start", &img.url]).spawn()
+                } else if cfg!(target_os = "macos") {
+                    Command::new("open").arg(&img.url).spawn()
+                } else {
+                    Command::new("xdg-open").arg(&img.url).spawn()
+                };
             } else {
                 eprintln!("Error: Failed to fetch image for opening.");
             }
@@ -295,6 +359,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
 fn print_help() {
     println!("Usage: waifu <command>");
     println!("\nA simple CLI to fetch images from nekos.best.\n");
@@ -325,83 +390,52 @@ fn random_category(categories: &[String]) -> Result<&str, io::Error> {
     Ok(&categories[index])
 }
 
-fn open_url(url: &str) -> io::Result<()> {
-    let mut command = if cfg!(target_os = "windows") {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", url]);
-        command
-    } else if cfg!(target_os = "macos") {
-        let mut command = Command::new("open");
-        command.arg(url);
-        command
+fn save_bytes_unique(url: &str, bytes: &[u8]) -> io::Result<String> {
+    let path_part = url.split(['?', '#']).next().unwrap_or_default();
+    let basename = path_part.rsplit('/').next().unwrap_or_default();
+    let basename = if basename.is_empty() || basename == "." || basename == ".." {
+        "waifu.png"
     } else {
-        let mut command = Command::new("xdg-open");
-        command.arg(url);
-        command
+        basename
     };
+    let path = Path::new(basename);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("waifu");
+    let extension = path.extension().and_then(|s| s.to_str());
 
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-}
-
-fn run_viewer(
-    child: &mut Child,
-    bytes: &[u8],
-    timeout: Duration,
-    termination_requested: Option<&AtomicBool>,
-) -> Option<ExitStatus> {
-    let stdin = child.stdin.take()?;
-    thread::scope(|scope| {
-        let writer = scope.spawn(move || {
-            let mut stdin = stdin;
-            stdin.write_all(bytes)
-        });
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            if termination_requested.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Ok(None) | Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-            }
+    for suffix in 0u64.. {
+        let filename = if suffix == 0 {
+            basename.to_owned()
+        } else if let Some(extension) = extension {
+            format!("{}-{}.{}", stem, suffix, extension)
+        } else {
+            format!("{}-{}", stem, suffix)
         };
-        let input_written = writer.join().is_ok_and(|result| result.is_ok());
-        status.filter(|_| input_written)
-    })
+        match OpenOptions::new().write(true).create_new(true).open(&filename) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&filename);
+                    return Err(error);
+                }
+                return Ok(filename);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("infinite filename suffix range")
 }
 
-fn render_image(
-    bytes: &[u8],
-    cols: u16,
-    rows: u16,
-    is_interactive: bool,
-    upscale: bool,
-    termination_requested: Option<&AtomicBool>,
-) -> bool {
+fn render_image(bytes: &[u8], cols: u16, rows: u16, is_interactive: bool, upscale: bool) -> bool {
     let title = "--waifu-cli--";
     let title_padding = cols.saturating_sub(title.len() as u16) / 2;
     let _ = execute!(io::stdout(), MoveToColumn(title_padding));
     println!("{}", title);
     println!();
 
-    let layout = tui_layout(rows);
-    let h_val = layout.image_height.to_string();
+    let h_val = rows.saturating_sub(4).to_string();
     let w_val = cols.to_string();
-    let place_val = format!("{}x{}@0x{}", w_val, h_val, layout.image_top);
+    let place_val = format!("{}x{}@0x1", w_val, h_val);
     let chafa_size = format!("{}x{}", w_val, h_val);
 
     let mut kitty_args = vec!["+kitten", "icat", "--stdin", "yes"];
@@ -422,282 +456,120 @@ fn render_image(
 
     for (cmd, args) in viewers {
         let mut command = Command::new(cmd);
-        command.args(&args).stdin(Stdio::piped()).stdout(Stdio::inherit());
+        command.args(&args).stdin(Stdio::piped());
 
-        if cmd != "kitty" && is_interactive {
-            let _ = execute!(io::stdout(), MoveTo(0, 2));
+        if cmd != "kitty" {
+            command.stdout(Stdio::piped());
         }
-        if termination_requested.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return false;
-        }
+
         if let Ok(mut child) = command.spawn() {
-            if run_viewer(&mut child, bytes, Duration::from_secs(15), termination_requested)
-                .is_some_and(|status| status.success())
-            {
-                return true;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(bytes);
             }
-            if is_interactive {
-                let _ = execute!(io::stdout(), terminal::Clear(terminal::ClearType::All), MoveTo(0, 0));
-                let _ = execute!(io::stdout(), MoveToColumn(title_padding));
-                println!("{}\n", title);
+
+            if cmd != "kitty" {
+                let mut output_bytes = Vec::new();
+                if let Some(mut child_stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = child_stdout.read_to_end(&mut output_bytes);
+                }
+                let status = child.wait().ok();
+
+                if status.map_or(false, |s| s.success()) && !output_bytes.is_empty() {
+                    if is_interactive {
+                        let _ = execute!(io::stdout(), MoveTo(0, 2));
+                    }
+                    let _ = io::stdout().write_all(&output_bytes);
+                    let _ = io::stdout().flush();
+                    return true;
+                }
+            } else {
+                if let Ok(status) = child.wait() {
+                    if status.success() {
+                        return true;
+                    }
+                }
             }
-        } else if cmd != "kitty" && is_interactive {
-            let _ = execute!(io::stdout(), terminal::Clear(terminal::ClearType::All), MoveTo(0, 0));
-            let _ = execute!(io::stdout(), MoveToColumn(title_padding));
-            println!("{}\n", title);
         }
     }
     false
 }
 
-struct TerminalGuard {
-    alternate_screen: bool,
-    raw_mode: bool,
-}
-
-impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
-        execute!(io::stdout(), EnterAlternateScreen)?;
-        let guard = Self { alternate_screen: true, raw_mode: false };
-        execute!(io::stdout(), Hide)?;
-        Ok(guard)
-    }
-
-    fn enable_raw_mode(&mut self) -> io::Result<()> {
-        terminal::enable_raw_mode()?;
-        self.raw_mode = true;
-        Ok(())
-    }
-
-    fn disable_raw_mode(&mut self) -> io::Result<()> {
-        if self.raw_mode {
-            terminal::disable_raw_mode()?;
-            self.raw_mode = false;
-        }
-        Ok(())
-    }
-
-    fn restore(&mut self) {
-        if self.raw_mode && terminal::disable_raw_mode().is_ok() {
-            self.raw_mode = false;
-        }
-        if self.alternate_screen && execute!(io::stdout(), LeaveAlternateScreen, Show).is_ok() {
-            self.alternate_screen = false;
-        }
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
-enum ImageLoadMessage {
-    Downloading { downloaded: u64, total: Option<u64> },
-    Finished(Result<(ImageResp, Vec<u8>), String>),
-}
-
-struct CancelImageLoadOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelImageLoadOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
-fn render_loading_screen(message: &str, frame: usize, previous_size: &mut Option<(u16, u16)>) {
-    let (cols, rows) = size().unwrap_or((80, 24));
-    let mut stdout = io::stdout();
-    if *previous_size != Some((cols, rows)) {
-        let _ = execute!(&mut stdout, terminal::Clear(terminal::ClearType::All));
-        let title = "--waifu-cli--";
-        let title_x = cols.saturating_sub(title.len() as u16) / 2;
-        let title_y = rows.min(2).saturating_sub(1);
-        let _ = execute!(&mut stdout, MoveTo(title_x, title_y));
-        let _ = write!(&mut stdout, "{}", title);
-        *previous_size = Some((cols, rows));
-    }
-
-    const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
-    let status = format!("{} {}", SPINNER[frame % SPINNER.len()], message);
-    let x = cols.saturating_sub(status.len() as u16) / 2;
-    let y = rows / 2;
-    let _ = execute!(
-        &mut stdout,
-        MoveTo(x, y),
-        terminal::Clear(terminal::ClearType::CurrentLine)
-    );
-    let _ = write!(&mut stdout, "{}", status);
-    let _ = stdout.flush();
-}
-
-fn load_image_with_progress(
-    client: &Client,
-    category: &str,
-    termination_requested: &AtomicBool,
-) -> Result<(ImageResp, Vec<u8>), String> {
-    let (tx, rx) = mpsc::channel();
-    let thread_client = client.clone();
-    let category = category.to_owned();
-    let download_cancelled = Arc::new(AtomicBool::new(false));
-    let _cancel_on_drop = CancelImageLoadOnDrop(Arc::clone(&download_cancelled));
-    let handle = thread::spawn(move || {
-        let worker_cancelled = Arc::clone(&download_cancelled);
-        let result = match fetch_image(&thread_client, &category) {
-            Ok(img) => {
-                if worker_cancelled.load(Ordering::Relaxed) {
-                    let _ = tx.send(ImageLoadMessage::Finished(Err("Image loading cancelled.".to_owned())));
-                    return;
-                }
-                thread_client
-                    .get(&img.url)
-                    .send()
-                    .and_then(|response| response.error_for_status())
-                    .map_err(|error| format!("Failed to download image: {}", error))
-                    .and_then(|mut response| {
-                        let total = response.content_length();
-                        let mut downloaded = 0u64;
-                        let mut bytes = Vec::new();
-                        let mut buffer = [0u8; 16 * 1024];
-                        let mut last_update = Instant::now();
-                        let _ = tx.send(ImageLoadMessage::Downloading { downloaded, total });
-                        loop {
-                            if worker_cancelled.load(Ordering::Relaxed) {
-                                return Err("Image loading cancelled.".to_owned());
-                            }
-                            let read = response
-                                .read(&mut buffer)
-                                .map_err(|error| format!("Failed to read image: {}", error))?;
-                            if read == 0 {
-                                break;
-                            }
-                            bytes.extend_from_slice(&buffer[..read]);
-                            downloaded = downloaded.saturating_add(read as u64);
-                            if last_update.elapsed() >= Duration::from_millis(100)
-                                || total.is_some_and(|total| downloaded >= total)
-                            {
-                                let _ = tx.send(ImageLoadMessage::Downloading { downloaded, total });
-                                last_update = Instant::now();
-                            }
-                        }
-                        if bytes.is_empty() || !looks_like_image(&bytes) {
-                            return Err("The URL didn't return a supported image file.".to_owned());
-                        }
-                        Ok((img, bytes))
-                    })
-            }
-            Err(error) => Err(error),
-        };
-        let _ = tx.send(ImageLoadMessage::Finished(result));
-    });
-
-    let mut message = "Fetching image details (q to cancel)".to_owned();
-    let mut frame = 0usize;
-    let mut previous_size = None;
-    loop {
-        if termination_requested.load(Ordering::Relaxed) {
-            return Err("Termination requested.".to_owned());
-        }
-        render_loading_screen(&message, frame, &mut previous_size);
-        if event::poll(Duration::from_millis(100)).map_err(|error| error.to_string())?
-            && let Event::Key(key) = event::read().map_err(|error| error.to_string())?
-        {
-            if is_ctrl_c(key.code, key.modifiers) {
-                termination_requested.store(true, Ordering::Relaxed);
-                return Err("Termination requested.".to_owned());
-            }
-            if is_loading_cancel_key(key.code, key.modifiers) {
-                return Err("Loading cancelled by user.".to_owned());
-            }
-        }
-        match rx.try_recv() {
-            Ok(ImageLoadMessage::Downloading { downloaded, total }) => {
-                message = format_download_progress(downloaded, total);
-                frame = frame.wrapping_add(1);
-            }
-            Ok(ImageLoadMessage::Finished(result)) => {
-                let _ = handle.join();
-                return result;
-            }
-            Err(mpsc::TryRecvError::Empty) => frame = frame.wrapping_add(1),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return Err("Image loading stopped unexpectedly.".to_owned());
-            }
-        }
-    }
-}
-
 fn fetch_and_display_image(client: &Client, category: &str, upscale: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "Interactive image mode needs a terminal.",
-        ).into());
-    }
-    let termination_requested = Arc::new(AtomicBool::new(false));
-    let _sigint_registration = signal_hook::flag::register(
-        signal_hook::consts::SIGINT,
-        Arc::clone(&termination_requested),
-    )?;
-    let _sigterm_registration = signal_hook::flag::register(
-        signal_hook::consts::SIGTERM,
-        Arc::clone(&termination_requested),
-    )?;
-    let mut terminal_guard = TerminalGuard::enter()?;
-    terminal_guard.enable_raw_mode()?;
+    let _ = execute!(io::stdout(), EnterAlternateScreen, Hide);
     let mut last_bytes: Vec<u8> = Vec::new();
-    let mut load_error = None;
 
-    loop {
-        let (img, bytes) = match load_image_with_progress(client, category, &termination_requested) {
-            Ok(image) => image,
-            Err(error) => {
-                load_error = Some(error);
+    loop { // image fetch/display section
+        let _ = execute!(io::stdout(), terminal::Clear(terminal::ClearType::All), MoveTo(0, 0));
+        let img_result = fetch_image(client, category);
+
+        let img = match img_result {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("Error: {}", e);
                 break;
             }
         };
-        let _ = execute!(io::stdout(), terminal::Clear(terminal::ClearType::All), MoveTo(0, 0));
+
+        let response = client.get(&img.url).send().and_then(|r| r.error_for_status());
+        let mut bytes = match response {
+            Ok(resp) => {
+                let content_type = resp.headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or("unknown");
+                
+                if !content_type.starts_with("image/") && !content_type.contains("octet-stream") {
+                    eprintln!("Warning: URL may not be an image (Content-Type: {})", content_type);
+                }
+
+                let bytes = resp.bytes().map(|b| b.to_vec()).unwrap_or_default();
+                if !bytes.is_empty() && !looks_like_image(&bytes) {
+                    eprintln!("Error: The URL did not return a supported image file.");
+                    Vec::new()
+                } else {
+                    bytes
+                }
+            }
+            Err(_) => Vec::new(),
+        };
+
+        if bytes.is_empty() {
+            eprintln!("Error: Failed to download image from {}", img.url);
+            break;
+        };
 
         let (cols, rows) = size().unwrap_or((80, 24));
-        if !render_image(&bytes, cols, rows, true, upscale, Some(&termination_requested)) {
+        
+        if !render_image(&bytes, cols, rows, true, upscale) {
             println!("No terminal image viewer found (kitty, wezterm, viu, chafa).");
             println!("Image URL: {}", img.url);
         }
 
         let mut continue_fetching = false;
+        terminal::enable_raw_mode()?;
 
         'input: loop {
-            if termination_requested.load(Ordering::Relaxed) {
-                break 'input;
-            }
             let print_prompt = || -> io::Result<()> {
                 let prompt = "[s]ave | [u]rl | [a]rtist | [o]pen | [n]ext | [q]uit:";
                 let (c, r) = size().unwrap_or((80, 24));
                 let p_padding = c.saturating_sub(prompt.len() as u16) / 2;
-                let layout = tui_layout(r);
                 execute!(
                     io::stdout(),
-                    MoveTo(p_padding, layout.prompt_row),
+                    MoveTo(p_padding, r.saturating_sub(1)),
                     terminal::Clear(terminal::ClearType::CurrentLine)
                 )?;
                 print!("{}", prompt);
                 io::stdout().flush()
             };
+
             let _ = print_prompt();
 
-            if !event::poll(Duration::from_millis(100))? {
-                continue;
-            }
-            match event::read()? {
-                Event::Key(key_event) => {
-                    if is_ctrl_c(key_event.code, key_event.modifiers) {
-                        termination_requested.store(true, Ordering::Relaxed);
-                        break 'input;
-                    }
-                    match key_event.code {
+            if let Ok(ev) = event::read() {
+                match ev {
+                    Event::Key(key_event) => match key_event.code {
                     KeyCode::Char('s') => {
-                        terminal_guard.disable_raw_mode()?;
+                        let _ = terminal::disable_raw_mode();
                         let _ = execute!(io::stdout(), MoveToColumn(0), terminal::Clear(terminal::ClearType::CurrentLine));
                         if let Ok(filename) = save_bytes_unique(&img.url, &bytes) {
                             println!("Image saved as {}", filename);
@@ -705,17 +577,19 @@ fn fetch_and_display_image(client: &Client, category: &str, upscale: bool) -> Re
                         } else {
                             eprintln!("Error: Failed to save image.");
                         }
-                        terminal_guard.enable_raw_mode()?;
+                        let _ = terminal::enable_raw_mode();
+                        continue 'input;
                     }
                     KeyCode::Char('u') => {
-                        terminal_guard.disable_raw_mode()?;
+                        let _ = terminal::disable_raw_mode();
                         let _ = execute!(io::stdout(), MoveToColumn(0), terminal::Clear(terminal::ClearType::CurrentLine));
                         println!("\nImage URL: {}", img.url);
-                        terminal_guard.enable_raw_mode()?;
+                        let _ = terminal::enable_raw_mode();
                         let _ = print_prompt();
+                        continue 'input;
                     }
                     KeyCode::Char('a') => {
-                        terminal_guard.disable_raw_mode()?;
+                        let _ = terminal::disable_raw_mode();
                         let _ = execute!(io::stdout(), MoveToColumn(0), terminal::Clear(terminal::ClearType::CurrentLine));
                         println!("--- Metadata ---");
                         println!("Artist: {}", img.artist_name.as_deref().unwrap_or("Unknown"));
@@ -724,12 +598,19 @@ fn fetch_and_display_image(client: &Client, category: &str, upscale: bool) -> Re
                         println!("----------------");
                         println!("(Press any key to return)");
                         let _ = event::read();
-                        terminal_guard.enable_raw_mode()?;
+                        let _ = terminal::enable_raw_mode();
                         let _ = execute!(io::stdout(), terminal::Clear(terminal::ClearType::FromCursorUp));
                         let _ = print_prompt();
+                        continue 'input;
                     }
                     KeyCode::Char('o') => {
-                        let _ = open_url(&img.url);
+                        let _ = if cfg!(target_os = "windows") {
+                            Command::new("cmd").args(["/C", "start", &img.url]).spawn()
+                        } else if cfg!(target_os = "macos") {
+                            Command::new("open").arg(&img.url).spawn()
+                        } else {
+                            Command::new("xdg-open").arg(&img.url).spawn()
+                        };
                     }
                     KeyCode::Char('n') => {
                         continue_fetching = true;
@@ -737,40 +618,35 @@ fn fetch_and_display_image(client: &Client, category: &str, upscale: bool) -> Re
                     }
                     KeyCode::Enter | KeyCode::Char('q') => break 'input,
                     _ => {}
+                    },
+                    Event::Resize(new_cols, new_rows) => {
+                        let _ = execute!(io::stdout(), terminal::Clear(terminal::ClearType::All), MoveTo(0, 0));
+                        if !render_image(&bytes, new_cols, new_rows, true, upscale) {
+                            println!("No terminal image viewer found (kitty, wezterm, viu, chafa).");
+                            println!("Image URL: {}", img.url);
+                        }
                     }
+                    _ => {}
                 }
-                Event::Resize(new_cols, new_rows) => {
-                    let _ = execute!(io::stdout(), terminal::Clear(terminal::ClearType::All), MoveTo(0, 0));
-                    if !render_image(&bytes, new_cols, new_rows, true, upscale, Some(&termination_requested)) {
-                        println!("No terminal image viewer found (kitty, wezterm, viu, chafa).");
-                        println!("Image URL: {}", img.url);
-                    }
-                }
-                _ => {}
             }
         }
 
+        let _ = terminal::disable_raw_mode();
         println!();
-        // Keep the image we just showed for the final redraw by moving its
-        // buffer. Cloning here copied every downloaded image in full, even
-        // when the user immediately requested another one.
-        last_bytes.zeroize();
-        last_bytes = bytes;
+
+        last_bytes = bytes.clone();
         if !continue_fetching {
             break;
         }
+
+        bytes.zeroize();
     }
 
-    terminal_guard.restore();
-    if termination_requested.load(Ordering::Relaxed) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "Image viewer interrupted.").into());
-    }
-    if let Some(error) = load_error {
-        eprintln!("Error: {}", error);
-    }
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+
     if !last_bytes.is_empty() {
         let (cols, rows) = size().unwrap_or((80, 24));
-        render_image(&last_bytes, cols, rows, false, upscale, None);
+        render_image(&last_bytes, cols, rows, false, upscale);
         last_bytes.zeroize();
     }
     Ok(())
@@ -854,9 +730,9 @@ fn batch_download(client: &Client, category: &str, count: usize, filters: Downlo
                             }
                             let size_kb = bytes.len() as f64 / 1024.0;
                             let dims = get_image_dimensions(&bytes);
-                            let size_ok = filters.min_size_kb.is_none_or(|minimum| size_kb >= minimum);
-                            let width_ok = filters.min_width.is_none_or(|minimum| dims.is_some_and(|(width, _)| width >= minimum));
-                            let height_ok = filters.min_height.is_none_or(|minimum| dims.is_some_and(|(_, height)| height >= minimum));
+                            let size_ok = filters.min_size_kb.map_or(true, |minimum| size_kb >= minimum);
+                            let width_ok = filters.min_width.map_or(true, |minimum| dims.is_some_and(|(width, _)| width >= minimum));
+                            let height_ok = filters.min_height.map_or(true, |minimum| dims.is_some_and(|(_, height)| height >= minimum));
                             if !size_ok || !width_ok || !height_ok {
                                 outcome = DownloadOutcome::RejectedByFilter;
                             } else {
